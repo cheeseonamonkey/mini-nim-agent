@@ -14,6 +14,10 @@ Requires Nim 2.2.10 or newer, Nimble, `/bin/bash`, and a POSIX system with `fork
 nimble build
 ```
 
+Run the renamed binary with `./mini-nim-agent` or `nimble run mini-nim-agent`.
+The explicit name is needed with Nimble versions that default `nimble run` to
+the package name (`mini_nim_agent`) rather than the renamed executable.
+
 ## Usage
 
 ```sh

@@ -1,9 +1,10 @@
 ## mini-nim-agent: minimal shell-based SWE agent with a persistent PTY.
 ## The terminal can be taken over between agent requests or with --attach.
 
-import std/[httpclient, json, os, posix, strutils, sysrand, times]
+import std/[httpclient, json, monotimes, os, posix, strutils, sysrand, times]
 import posix/termios
 import ngum/menu
+import tea/runtime
 
 proc forkpty(m: var cint, n: cstring, t: pointer, w: pointer): Pid
   {.importc: "forkpty", header: "\"pty.h\"", sideEffect.}
@@ -286,6 +287,14 @@ const providers = [
   ("OpenCode", "OPENCODE_API_KEY", "https://opencode.ai/zen/v1"),
   ("OpenAI", "OPENAI_API_KEY", "https://api.openai.com/v1")]
 
+proc runMenu(root: MenuNode): MenuState =
+  # ngum 0.4 disables terminal output processing but renders bare LF.
+  runtime.run(
+    proc(): MenuState = newMenuState(root),
+    proc(state: var MenuState, msg: Msg): Cmd =
+      menuUpdate(state, msg, defaultKeys(), getMonoTime(), 12),
+    proc(state: MenuState): string = menuRender(state, maxRows = 12).replace("\n", "\r\n") & "\r\n")
+
 proc prompt(label: string): string =
   stderr.write(label)
   stderr.flushFile()
@@ -338,7 +347,7 @@ proc configureProvider(cfg: var Config, interactive: bool): bool =
         choices.add(itemNode(name, action($i), hint = if getEnv(key).len > 0: key else: ""))
     if available.len == 0:
       choices.add(itemNode("Custom OpenAI-compatible endpoint", action("custom")))
-    let selected = newMenu("Choose a provider", choices).run(pageSize = 12)
+    let selected = runMenu(newMenu("Choose a provider", choices))
     if selected.cancelled or selected.command.id.len == 0:
       return false
     if selected.command.id == "custom":
@@ -397,7 +406,7 @@ proc chooseModel(cfg: Config): string =
         choices.add(itemNode(id, action("model", id)))
   except CatchableError as e:
     stderr.writeLine("mini-nim-agent: could not load models: ", e.msg, "; enter a model ID manually")
-  let selected = newMenu("Choose a model", choices).run(pageSize = 12)
+  let selected = runMenu(newMenu("Choose a model", choices))
   if selected.cancelled:
     return ""
   if selected.command.id == "model":
