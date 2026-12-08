@@ -1,7 +1,7 @@
-## nimagent: minimal shell-based SWE agent with a persistent PTY.
+## mini-nim-agent: minimal shell-based SWE agent with a persistent PTY.
 ## The terminal can be taken over between agent requests or with --attach.
 
-import std/[httpclient, json, os, posix, strutils, times]
+import std/[httpclient, json, os, posix, strutils, sysrand, times]
 import posix/termios
 import ngum/menu
 
@@ -11,13 +11,41 @@ var environ {.importc: "environ".}: cstringArray
 var TIOCSWINSZ {.importc: "TIOCSWINSZ", header: "\"sys/ioctl.h\"".}: culong
 
 const
-  rcMarker = "__NIMAGENT_RC__"
   sentinel = "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
-  usageText = "usage: nimagent [--model M] [--base-url U] [--api-key K] [-o out] (-t task | task...) | --attach\n" &
-    "env: NIMAGENT_MODEL NIMAGENT_BASE_URL NIMAGENT_API_KEY OPENROUTER_API_KEY KILO_API_KEY\n" &
-    "     OPENCODE_ZEN_API_KEY OPENCODE_GO_API_KEY OPENCODE_API_KEY OPENAI_API_KEY\n" &
-    "opts: -m/--model -t/--task -o/--output --base-url --api-key --step-limit N\n" &
-    "      --cmd-timeout S --no-live --attach -h/--help (long value options also accept =value)"
+  usageText = """mini-nim-agent — a small software engineering agent with a persistent terminal
+
+Usage:
+  mini-nim-agent [options] [task...]
+  mini-nim-agent --attach
+
+Run without arguments for interactive provider, model, and task setup.
+Non-interactive sessions require a task and model.
+
+Options:
+  -m, --model ID       Model ID (default: MINI_NIM_AGENT_MODEL or interactive selection)
+  -t, --task TEXT      Task to solve; positional words also form the task
+  -o, --output PATH    Trajectory file (default: mini-nim-agent.traj.json)
+      --base-url URL   OpenAI-compatible API base URL
+      --api-key KEY    API key; prefer an environment variable to avoid shell history
+      --step-limit N   Maximum model calls; 0 means unlimited (default: 0)
+      --cmd-timeout S  Command timeout in seconds (default: 120)
+      --no-live        Do not mirror shell output
+      --attach         Open the shell directly; Ctrl-] returns
+  -h, --help           Show this help
+
+Environment:
+  MINI_NIM_AGENT_MODEL, MINI_NIM_AGENT_BASE_URL
+  OPENROUTER_API_KEY, KILO_API_KEY, OPENCODE_ZEN_API_KEY,
+  OPENCODE_GO_API_KEY, OPENCODE_API_KEY, OPENAI_API_KEY
+
+Examples:
+  mini-nim-agent
+  OPENROUTER_API_KEY=... mini-nim-agent -m provider/model -t 'Fix the tests'
+  mini-nim-agent --base-url http://localhost:8000/v1 -m my-model 'Explain this repo'
+
+The model can execute commands with your permissions. Use an isolated environment.
+At the task prompt: /key sets the key for this run; /help lists setup commands.
+During a run, press t between steps to take over; Ctrl-] returns to the agent."""
 
 type
   ExecResult = object
@@ -55,11 +83,11 @@ proc spawn(e: Env) =
       envp.add(environ[i])
     inc i
   envp.add("PS1=".cstring); envp.add("PS2=".cstring); envp.add(nil.cstring)
-  var argv = @["/bin/sh".cstring, nil.cstring]
+  var argv = @["/bin/bash".cstring, "--noprofile".cstring, "--norc".cstring, "-i".cstring, nil.cstring]
   var master: cint = -1
   let pid = forkpty(master, nil, nil, nil)
   if pid == 0:
-    discard execve("/bin/sh".cstring, cast[cstringArray](addr argv[0]),
+    discard execve("/bin/bash".cstring, cast[cstringArray](addr argv[0]),
       cast[cstringArray](addr envp[0]))
     quit(127)
   doAssert pid > 0.Pid, "forkpty failed"
@@ -83,9 +111,14 @@ proc spawn(e: Env) =
 proc exec(e: Env, command: string): ExecResult =
   if e.masterFd == -1:
     spawn(e)
-  let script = command & "\necho " & rcMarker & "$?\n"
+  var marker = "__MINI_NIM_AGENT_RC_"
+  for b in urandom(12):
+    marker.add(toHex(int(b), 2))
+  marker.add("__")
+  let script = command & "\necho " & marker & "$?\n"
   var buf: array[8192, char]
   var outp = ""
+  var mirrored = 0
   var written = 0
   var status: cint = 0
   var reaped = false
@@ -107,13 +140,16 @@ proc exec(e: Env, command: string): ExecResult =
       if n > 0:
         for i in 0 .. n.int - 1:
           outp.add(buf[i])
-        if e.mirror:
-          discard write(1.cint, addr buf[0], n.int)
       else:
         break
-    let mi = outp.find(rcMarker)
+    let mi = outp.find(marker)
+    if e.mirror:
+      let safeEnd = if mi >= 0: mi else: max(0, outp.len - marker.len + 1)
+      if safeEnd > mirrored:
+        discard write(1.cint, unsafeAddr outp[mirrored], safeEnd - mirrored)
+        mirrored = safeEnd
     if mi > -1:
-      var j = mi + rcMarker.len
+      var j = mi + marker.len
       var digits = ""
       while not (j >= outp.len) and outp[j] in '0'..'9':
         digits.add(outp[j])
@@ -144,6 +180,8 @@ proc exec(e: Env, command: string): ExecResult =
       break
     sleep(5)
   if not done:
+    if e.mirror and mirrored < outp.len:
+      discard write(1.cint, unsafeAddr outp[mirrored], outp.len - mirrored)
     clean = outp
   if not reaped and e.masterFd >= 0:
     reaped = waitpid(e.pid, status, WNOHANG) == e.pid
@@ -196,7 +234,7 @@ proc takeover(e: Env) =
     spawn(e)
   let wasRaw = saved or rawStdin()
   setEcho(e.masterFd, true)
-  let hint = "\r\n[nimagent tty: Ctrl-] back to agent]\r\n"
+  let hint = "\r\n[mini-nim-agent tty: Ctrl-] back to agent]\r\n"
   discard write(1.cint, cast[ptr char](hint.cstring), hint.len.int)
   var buf: array[4096, char]
   var done = false
@@ -240,6 +278,91 @@ type
     mirror: bool
     attachOnly: bool
 
+const providers = [
+  ("OpenRouter", "OPENROUTER_API_KEY", "https://openrouter.ai/api/v1"),
+  ("Kilo", "KILO_API_KEY", "https://api.kilo.ai/api/gateway"),
+  ("OpenCode Zen", "OPENCODE_ZEN_API_KEY", "https://opencode.ai/zen/v1"),
+  ("OpenCode Go", "OPENCODE_GO_API_KEY", "https://opencode.ai/zen/go/v1"),
+  ("OpenCode", "OPENCODE_API_KEY", "https://opencode.ai/zen/v1"),
+  ("OpenAI", "OPENAI_API_KEY", "https://api.openai.com/v1")]
+
+proc prompt(label: string): string =
+  stderr.write(label)
+  stderr.flushFile()
+  try:
+    result = stdin.readLine().strip()
+  except EOFError:
+    result = ""
+
+proc promptSecret(): string =
+  stderr.write("API key (not saved): ")
+  stderr.flushFile()
+  var original: Termios
+  if tcGetAttr(0.cint, original.addr) != 0:
+    stderr.writeLine("mini-nim-agent: cannot securely read an API key from this terminal")
+    return ""
+  var modified = original
+  modified.c_lflag = modified.c_lflag and not ECHO
+  if tcSetAttr(0.cint, 0.cint, modified.addr) != 0:
+    stderr.writeLine("mini-nim-agent: cannot disable terminal echo")
+    return ""
+  try:
+    result = stdin.readLine().strip()
+  except EOFError:
+    discard
+  finally:
+    discard tcSetAttr(0.cint, 0.cint, original.addr)
+    stderr.writeLine("")
+
+
+proc configureProvider(cfg: var Config, interactive: bool): bool =
+  if cfg.baseUrl.len > 0:
+    cfg.baseUrl = cfg.baseUrl.strip(chars = {'/'}, leading = false)
+    if cfg.apiKey.len == 0:
+      for (_, key, url) in providers:
+        if cfg.baseUrl == url and getEnv(key).len > 0:
+          cfg.apiKey = getEnv(key)
+          break
+    if interactive and cfg.apiKey.len == 0:
+      stderr.writeLine("mini-nim-agent: no API key configured; use /key at the task prompt")
+    return true
+  var available: seq[int]
+  for i, (_, key, _) in providers:
+    if getEnv(key).len > 0:
+      available.add(i)
+  var chosen = -1
+  if interactive and (available.len > 1 or (available.len == 0 and cfg.apiKey.len == 0)):
+    var choices: seq[MenuNode]
+    for i, (name, key, _) in providers:
+      if available.len == 0 or i in available:
+        choices.add(itemNode(name, action($i), hint = if getEnv(key).len > 0: key else: ""))
+    if available.len == 0:
+      choices.add(itemNode("Custom OpenAI-compatible endpoint", action("custom")))
+    let selected = newMenu("Choose a provider", choices).run(pageSize = 12)
+    if selected.cancelled or selected.command.id.len == 0:
+      return false
+    if selected.command.id == "custom":
+      cfg.baseUrl = prompt("API base URL: ").strip(chars = {'/'}, leading = false)
+      if cfg.baseUrl.len == 0:
+        return false
+    else:
+      chosen = parseInt(selected.command.id)
+  elif available.len > 0:
+    chosen = available[0]
+  else:
+    cfg.baseUrl = "https://api.openai.com/v1"
+  if chosen >= 0:
+    cfg.baseUrl = providers[chosen][2]
+    if cfg.apiKey.len == 0:
+      cfg.apiKey = getEnv(providers[chosen][1])
+  if interactive and cfg.apiKey.len == 0:
+    if chosen >= 0:
+      stderr.writeLine("mini-nim-agent: no API key configured. Set one with /key, or before launching with: export ",
+        providers[chosen][1], "='your-api-key'")
+    else:
+      stderr.writeLine("mini-nim-agent: no API key configured; use /key at the task prompt")
+  true
+
 const
   fillError = "Tool call error: {{error}}. Reply with at least one bash tool call, or submit: echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
   instanceTemplate = """Please solve this issue: {{task}}
@@ -254,7 +377,7 @@ let bashTool = %*{"type": "function", "function": {"name": "bash", "description"
 
 proc chooseModel(cfg: Config): string =
   if isatty(0.cint) != 1 or isatty(1.cint) != 1:
-    stderr.writeLine("nimagent: no model given; use --model or NIMAGENT_MODEL in non-interactive sessions")
+    stderr.writeLine("mini-nim-agent: no model given; use --model or MINI_NIM_AGENT_MODEL in non-interactive sessions")
     return ""
   var choices = @[itemNode("Enter a model ID", action("manual"))]
   try:
@@ -273,7 +396,7 @@ proc chooseModel(cfg: Config): string =
       if id.len > 0:
         choices.add(itemNode(id, action("model", id)))
   except CatchableError as e:
-    stderr.writeLine("nimagent: could not load models: ", e.msg, "; enter a model ID manually")
+    stderr.writeLine("mini-nim-agent: could not load models: ", e.msg, "; enter a model ID manually")
   let selected = newMenu("Choose a model", choices).run(pageSize = 12)
   if selected.cancelled:
     return ""
@@ -293,6 +416,7 @@ proc queryModel(cfg: Config, messages: seq[JsonNode]): JsonNode =
   if cfg.apiKey.len > 0:
     headers["Authorization"] = "Bearer " & cfg.apiKey
   let client = newHttpClient(timeout = 300000)
+  defer: client.close()
   client.headers = headers
   var lastErr = ""
   for attempt in 0 .. 2:
@@ -301,10 +425,10 @@ proc queryModel(cfg: Config, messages: seq[JsonNode]): JsonNode =
       if int(resp.code) >= 300:
         raise newException(ValueError, "HTTP " & $int(resp.code) & ": " & resp.body)
       let parsed = parseJson(resp.body)
-      if not parsed{"error"}.isNil:
+      if not parsed{"error"}.isNil and parsed{"error"}.kind != JNull:
         raise newException(ValueError, $parsed["error"])
       return parsed
-    except Exception as e:
+    except CatchableError as e:
       lastErr = e.msg
       if attempt >= 2:
         break
@@ -321,11 +445,11 @@ proc observation(res: ExecResult, timeoutSec: int): string =
   $obs
 
 proc saveTraj(path: string, messages: seq[JsonNode], cfg: Config, nCalls: int, cost: float64, status: string, submission: string) =
-  let root = %*{"trajectory_format": "nimagent-0.1", "info": {"exit_status": status, "submission": submission, "model_stats": {"instance_cost": cost, "api_calls": nCalls}, "config": {"model": cfg.modelName, "base_url": cfg.baseUrl}}, "messages": messages}
+  let root = %*{"trajectory_format": "mini-nim-agent-0.1", "info": {"exit_status": status, "submission": submission, "model_stats": {"instance_cost": cost, "api_calls": nCalls}, "config": {"model": cfg.modelName, "base_url": cfg.baseUrl}}, "messages": messages}
   try:
     writeFile(path, $root)
   except IOError as e:
-    echo "nimagent: could not save trajectory: ", e.msg
+    stderr.writeLine("mini-nim-agent: could not save trajectory: ", e.msg)
 
 proc addExit(messages: var seq[JsonNode], status: string, submission: string) =
   messages.add(%*{"role": "exit", "content": submission, "extra": {"exit_status": status, "submission": submission}})
@@ -346,7 +470,7 @@ proc runAgent(cfg: Config, env: Env, task: string, interactive: bool): tuple[sta
           for i in 0 .. n.int - 1:
             if kb[i] == 't':
               takeover(env)
-              echo "[nimagent] agent resuming"
+              echo "[mini-nim-agent] agent resuming"
             elif kb[i] == '\x03' and env.masterFd >= 0:
               var c: char = '\x03'
               discard write(env.masterFd, addr c, 1.int)
@@ -358,7 +482,7 @@ proc runAgent(cfg: Config, env: Env, task: string, interactive: bool): tuple[sta
       break
     inc nCalls
     if interactive:
-      stderr.writeLine("[nimagent] requesting model response (step ", nCalls, ")")
+      stderr.writeLine("[mini-nim-agent] requesting model response (step ", nCalls, ")")
     var resp: JsonNode
     try:
       resp = queryModel(cfg, messages)
@@ -367,35 +491,54 @@ proc runAgent(cfg: Config, env: Env, task: string, interactive: bool): tuple[sta
       submission = e.msg
       addExit(messages, status, submission)
       break
-    let usage = resp{"usage"}
-    if not usage.isNil:
-      cost += usage{"cost"}.getFloat(0.0)
-    let msg = resp["choices"][0]["message"]
+    let usage = resp{"usage", "cost"}
+    if not usage.isNil and usage.kind in {JFloat, JInt}:
+      cost += usage.getFloat(0.0)
+    let choices = resp{"choices"}
+    if choices.isNil or choices.kind != JArray or choices.len == 0 or
+        choices[0]{"message"}.isNil or choices[0]{"message"}.kind != JObject:
+      status = "ModelError"
+      submission = "model response did not contain a valid assistant message"
+      addExit(messages, status, submission)
+      break
+    let msg = choices[0]["message"]
     messages.add(msg)
+    let text = msg{"content"}
+    if not text.isNil and text.kind == JString and text.getStr().len > 0:
+      echo text.getStr()
     let tcs = msg{"tool_calls"}
-    let calls = if tcs.isNil or tcs.kind == JNull: @[] else: tcs.getElems()
+    let calls = if tcs.isNil or tcs.kind != JArray: @[] else: tcs.getElems()
     var fmtErr = ""
     if calls.len == 0:
       fmtErr = "no tool call in response"
     else:
       for tc in calls:
+        let callId = tc{"id"}.getStr("")
+        if callId.len == 0:
+          status = "ModelError"
+          submission = "model returned a tool call without an ID"
+          addExit(messages, status, submission)
+          break
         let fnNode = tc{"function"}
         let name = fnNode{"name"}.getStr("")
         var command = ""
         try:
           command = parseJson(fnNode{"arguments"}.getStr("")){"command"}.getStr("")
-        except Exception:
+        except CatchableError:
           command = ""
         if name != "bash" or command.len == 0:
           fmtErr = "bad tool call"
-          break
+          messages.add(%*{"role": "tool", "tool_call_id": callId, "content": "Invalid tool call: expected bash with a non-empty command."})
+          continue
         let res = exec(env, command)
         if res.submitted:
           status = "Submitted"
           submission = res.submission
           addExit(messages, status, submission)
           break
-        messages.add(%*{"role": "tool", "tool_call_id": tc{"id"}.getStr(""), "content": observation(res, cfg.cmdTimeout)})
+        messages.add(%*{"role": "tool", "tool_call_id": callId, "content": observation(res, cfg.cmdTimeout)})
+    if status.len > 0:
+      break
     if fmtErr.len > 0:
       inc consec
       messages.add(%*{"role": "user", "content": fillError.replace("{{error}}", fmtErr)})
@@ -410,7 +553,7 @@ proc runAgent(cfg: Config, env: Env, task: string, interactive: bool): tuple[sta
 
 proc nextVal(args: seq[string], i: var int, opt: string): string =
   if i + 1 >= args.len:
-    echo "nimagent: missing value for ", opt
+    stderr.writeLine("mini-nim-agent: missing value for ", opt)
     quit(1)
   inc i
   args[i]
@@ -422,11 +565,11 @@ proc numberOption(value, name: string, minimum: int): int =
       return
   except ValueError:
     discard
-  stderr.writeLine("nimagent: ", name, " must be an integer >= ", minimum, ": ", value)
+  stderr.writeLine("mini-nim-agent: ", name, " must be an integer >= ", minimum, ": ", value)
   quit(1)
 
 proc parseArgs(): tuple[cfg: Config, task: string] =
-  var cfg = Config(stepLimit: 0, cmdTimeout: 120, outputPath: "nimagent.traj.json", mirror: true)
+  var cfg = Config(stepLimit: 0, cmdTimeout: 120, outputPath: "mini-nim-agent.traj.json", mirror: true)
   var task = ""
   var pos: seq[string] = @[]
   let args = commandLineParams()
@@ -453,7 +596,7 @@ proc parseArgs(): tuple[cfg: Config, task: string] =
       echo usageText
       quit(0)
     elif a.startsWith("-"):
-      echo "nimagent: unknown option ", a
+      stderr.writeLine("mini-nim-agent: unknown option ", a)
       quit(1)
     else:
       pos.add(a)
@@ -461,22 +604,9 @@ proc parseArgs(): tuple[cfg: Config, task: string] =
   if task.len == 0 and pos.len > 0:
     task = pos.join(" ")
   if cfg.modelName.len == 0:
-    cfg.modelName = getEnv("NIMAGENT_MODEL")
-  if cfg.apiKey.len == 0:
-    cfg.apiKey = getEnv("NIMAGENT_API_KEY")
+    cfg.modelName = getEnv("MINI_NIM_AGENT_MODEL")
   if cfg.baseUrl.len == 0:
-    cfg.baseUrl = getEnv("NIMAGENT_BASE_URL")
-  const providers = [("OPENROUTER_API_KEY", "https://openrouter.ai/api/v1"), ("KILO_API_KEY", "https://api.kilo.ai/api/gateway"), ("OPENCODE_ZEN_API_KEY", "https://opencode.ai/zen/v1"), ("OPENCODE_GO_API_KEY", "https://opencode.ai/zen/go/v1"), ("OPENCODE_API_KEY", "https://opencode.ai/zen/v1"), ("OPENAI_API_KEY", "https://api.openai.com/v1")]
-  for (k, u) in providers:
-    let v = getEnv(k)
-    if v.len > 0 and (cfg.baseUrl.len == 0 or cfg.baseUrl.strip(chars = {'/'}, leading = false) == u):
-      if cfg.apiKey.len == 0: cfg.apiKey = v
-      if cfg.baseUrl.len == 0: cfg.baseUrl = u
-      break
-  if cfg.baseUrl.len == 0:
-    cfg.baseUrl = "https://api.openai.com/v1"
-  while cfg.baseUrl.len > 1 and cfg.baseUrl.endsWith("/"):
-    cfg.baseUrl = cfg.baseUrl[0 .. cfg.baseUrl.len - 2]
+    cfg.baseUrl = getEnv("MINI_NIM_AGENT_BASE_URL")
   (cfg, task)
 
 when isMainModule:
@@ -487,24 +617,47 @@ when isMainModule:
     takeover(env)
     restoreStdin()
     quit(0)
-  if task.len == 0:
-    echo "nimagent: no task given (use --task or a positional argument)"
-    echo usageText
+  let canPrompt = isatty(0.cint) == 1 and isatty(1.cint) == 1
+  if not canPrompt and task.len == 0:
+    stderr.writeLine("mini-nim-agent: no task given (use --task or a positional argument)")
     quit(1)
+  if not configureProvider(cfg, canPrompt):
+    stderr.writeLine("mini-nim-agent: no provider selected")
+    quit(1)
+  if task.len == 0 and canPrompt:
+    stderr.writeLine("Enter a task, /key to set an API key, or /help for setup commands.")
+    while task.len == 0:
+      let input = prompt("Task> ")
+      case input
+      of "":
+        stderr.writeLine("mini-nim-agent: no task given")
+        quit(1)
+      of "/key":
+        cfg.apiKey = promptSecret()
+        stderr.writeLine(if cfg.apiKey.len > 0: "API key set for this run." else: "No API key set.")
+      of "/help":
+        stderr.writeLine("/key  Set an API key for this run (not saved)\n/help Show setup commands\n/quit Exit")
+      of "/quit":
+        quit(0)
+      else:
+        task = input
   if cfg.modelName.len == 0:
     cfg.modelName = chooseModel(cfg)
     if cfg.modelName.len == 0:
-      stderr.writeLine("nimagent: no model selected")
+      stderr.writeLine("mini-nim-agent: no model selected")
       quit(1)
   let interactive = rawStdin()
   if interactive:
-    echo "[nimagent] press t to take over between steps (Ctrl-] to return)"
-  let (status, submission) = runAgent(cfg, env, task, interactive)
-  restoreStdin()
-  if env.masterFd >= 0:
-    discard kill(env.pid, SIGHUP)
-    discard close(env.masterFd)
-  echo "nimagent exit: ", status, " (trajectory: ", cfg.outputPath, ")"
+    echo "[mini-nim-agent] press t to take over between steps (Ctrl-] to return)"
+  var status, submission: string
+  try:
+    (status, submission) = runAgent(cfg, env, task, interactive)
+  finally:
+    restoreStdin()
+    if env.masterFd >= 0:
+      discard kill(env.pid, SIGHUP)
+      discard close(env.masterFd)
+  echo "mini-nim-agent exit: ", status, " (trajectory: ", cfg.outputPath, ")"
   if submission.len > 0:
     echo submission
   quit(if status == "Submitted": 0 else: 1)

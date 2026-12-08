@@ -2,9 +2,9 @@
 
 version       = "0.2.0"
 author        = "cheeseonamonkey"
-description   = "A minimal terminal-based software engineering agent"
+description   = "A minimal terminal-based software engineering agent for interactive use and CI workflows"
 license       = "MIT+"
-bin           = @["nimagent"]
+namedBin["mini_nim_agent"] = "mini-nim-agent"
 
 
 # Dependencies
