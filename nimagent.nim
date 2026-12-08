@@ -1,11 +1,9 @@
-## nimagent: minimal bash-only SWE agent. Single file, stdlib only.
-## One persistent PTY shell, everything over fds: command bytes to the
-## master fd, output and exit-code marker back on the same fd. The user
-## sees the tty live and can take it over (key t while running, or
-## --attach). Usage: nimagent --model M [--base-url U] [--api-key K] -t task
+## nimagent: minimal shell-based SWE agent with a persistent PTY.
+## The terminal can be taken over between agent requests or with --attach.
 
 import std/[httpclient, json, os, posix, strutils, times]
 import posix/termios
+import ngum/menu
 
 proc forkpty(m: var cint, n: cstring, t: pointer, w: pointer): Pid
   {.importc: "forkpty", header: "\"pty.h\"", sideEffect.}
@@ -15,11 +13,11 @@ var TIOCSWINSZ {.importc: "TIOCSWINSZ", header: "\"sys/ioctl.h\"".}: culong
 const
   rcMarker = "__NIMAGENT_RC__"
   sentinel = "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
-  usageText = "usage: nimagent --model M [--base-url U] [--api-key K] [-o out] -t task | --attach\n" &
+  usageText = "usage: nimagent [--model M] [--base-url U] [--api-key K] [-o out] (-t task | task...) | --attach\n" &
     "env: NIMAGENT_MODEL NIMAGENT_BASE_URL NIMAGENT_API_KEY OPENROUTER_API_KEY KILO_API_KEY\n" &
     "     OPENCODE_ZEN_API_KEY OPENCODE_GO_API_KEY OPENCODE_API_KEY OPENAI_API_KEY\n" &
     "opts: -m/--model -t/--task -o/--output --base-url --api-key --step-limit N\n" &
-    "      --cmd-timeout S --no-live --attach -h/--help (all also take =value form)"
+    "      --cmd-timeout S --no-live --attach -h/--help (long value options also accept =value)"
 
 type
   ExecResult = object
@@ -173,10 +171,12 @@ proc exec(e: Env, command: string): ExecResult =
 
 var savedT: Termios
 var saved = false
+var savedFlags: cint = -1
 
 proc rawStdin(): bool =
   if isatty(0.cint) != 1 or tcGetAttr(0.cint, savedT.addr) != 0:
     return false
+  savedFlags = fcntl(0.cint, F_GETFL)
   var r = savedT
   r.c_lflag = r.c_lflag and not (ICANON or ECHO or ISIG)
   discard tcSetAttr(0.cint, 0.cint, r.addr)
@@ -187,6 +187,8 @@ proc rawStdin(): bool =
 proc restoreStdin() =
   if saved:
     discard tcSetAttr(0.cint, 0.cint, savedT.addr)
+    if savedFlags >= 0:
+      discard fcntl(0.cint, F_SETFL, savedFlags)
     saved = false
 
 proc takeover(e: Env) =
@@ -249,6 +251,41 @@ Optionally followed on the next lines by your final output.
 """
 
 let bashTool = %*{"type": "function", "function": {"name": "bash", "description": "Run a command in the persistent bash terminal.", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": @["command"]}}}
+
+proc chooseModel(cfg: Config): string =
+  if isatty(0.cint) != 1 or isatty(1.cint) != 1:
+    stderr.writeLine("nimagent: no model given; use --model or NIMAGENT_MODEL in non-interactive sessions")
+    return ""
+  var choices = @[itemNode("Enter a model ID", action("manual"))]
+  try:
+    let client = newHttpClient(timeout = 15000)
+    defer: client.close()
+    if cfg.apiKey.len > 0:
+      client.headers = newHttpHeaders({"Authorization": "Bearer " & cfg.apiKey})
+    let response = client.get(cfg.baseUrl & "/models")
+    if int(response.code) >= 300:
+      raise newException(ValueError, "HTTP " & $int(response.code))
+    let data = parseJson(response.body){"data"}
+    if data.isNil or data.kind != JArray:
+      raise newException(ValueError, "invalid model list")
+    for model in data:
+      let id = model{"id"}.getStr("")
+      if id.len > 0:
+        choices.add(itemNode(id, action("model", id)))
+  except CatchableError as e:
+    stderr.writeLine("nimagent: could not load models: ", e.msg, "; enter a model ID manually")
+  let selected = newMenu("Choose a model", choices).run(pageSize = 12)
+  if selected.cancelled:
+    return ""
+  if selected.command.id == "model":
+    return selected.command.payload
+  if selected.command.id == "manual":
+    stderr.write("Model ID: ")
+    stderr.flushFile()
+    try:
+      return stdin.readLine().strip()
+    except EOFError:
+      return ""
 
 proc queryModel(cfg: Config, messages: seq[JsonNode]): JsonNode =
   let body = %*{"model": cfg.modelName, "messages": messages, "tools": [bashTool]}
@@ -320,6 +357,8 @@ proc runAgent(cfg: Config, env: Env, task: string, interactive: bool): tuple[sta
       addExit(messages, status, submission)
       break
     inc nCalls
+    if interactive:
+      stderr.writeLine("[nimagent] requesting model response (step ", nCalls, ")")
     var resp: JsonNode
     try:
       resp = queryModel(cfg, messages)
@@ -376,6 +415,16 @@ proc nextVal(args: seq[string], i: var int, opt: string): string =
   inc i
   args[i]
 
+proc numberOption(value, name: string, minimum: int): int =
+  try:
+    result = parseInt(value)
+    if result >= minimum:
+      return
+  except ValueError:
+    discard
+  stderr.writeLine("nimagent: ", name, " must be an integer >= ", minimum, ": ", value)
+  quit(1)
+
 proc parseArgs(): tuple[cfg: Config, task: string] =
   var cfg = Config(stepLimit: 0, cmdTimeout: 120, outputPath: "nimagent.traj.json", mirror: true)
   var task = ""
@@ -394,10 +443,10 @@ proc parseArgs(): tuple[cfg: Config, task: string] =
     elif a.startsWith("--task="): task = a[7 .. ^1]
     elif a == "--output" or a == "-o": cfg.outputPath = nextVal(args, i, a)
     elif a.startsWith("--output="): cfg.outputPath = a[9 .. ^1]
-    elif a == "--step-limit": cfg.stepLimit = parseInt(nextVal(args, i, a))
-    elif a.startsWith("--step-limit="): cfg.stepLimit = parseInt(a[13 .. ^1])
-    elif a == "--cmd-timeout": cfg.cmdTimeout = parseInt(nextVal(args, i, a))
-    elif a.startsWith("--cmd-timeout="): cfg.cmdTimeout = parseInt(a[14 .. ^1])
+    elif a == "--step-limit": cfg.stepLimit = numberOption(nextVal(args, i, a), a, 0)
+    elif a.startsWith("--step-limit="): cfg.stepLimit = numberOption(a[13 .. ^1], "--step-limit", 0)
+    elif a == "--cmd-timeout": cfg.cmdTimeout = numberOption(nextVal(args, i, a), a, 1)
+    elif a.startsWith("--cmd-timeout="): cfg.cmdTimeout = numberOption(a[14 .. ^1], "--cmd-timeout", 1)
     elif a == "--no-live": cfg.mirror = false
     elif a == "--attach": cfg.attachOnly = true
     elif a == "-h" or a == "--help":
@@ -420,7 +469,7 @@ proc parseArgs(): tuple[cfg: Config, task: string] =
   const providers = [("OPENROUTER_API_KEY", "https://openrouter.ai/api/v1"), ("KILO_API_KEY", "https://api.kilo.ai/api/gateway"), ("OPENCODE_ZEN_API_KEY", "https://opencode.ai/zen/v1"), ("OPENCODE_GO_API_KEY", "https://opencode.ai/zen/go/v1"), ("OPENCODE_API_KEY", "https://opencode.ai/zen/v1"), ("OPENAI_API_KEY", "https://api.openai.com/v1")]
   for (k, u) in providers:
     let v = getEnv(k)
-    if v.len > 0:
+    if v.len > 0 and (cfg.baseUrl.len == 0 or cfg.baseUrl.strip(chars = {'/'}, leading = false) == u):
       if cfg.apiKey.len == 0: cfg.apiKey = v
       if cfg.baseUrl.len == 0: cfg.baseUrl = u
       break
@@ -431,24 +480,25 @@ proc parseArgs(): tuple[cfg: Config, task: string] =
   (cfg, task)
 
 when isMainModule:
-  let (cfg, task) = parseArgs()
+  var (cfg, task) = parseArgs()
   let env = Env(masterFd: -1, pid: 0.Pid, timeoutSec: cfg.cmdTimeout, mirror: cfg.mirror)
   if cfg.attachOnly:
     discard rawStdin()
     takeover(env)
     restoreStdin()
     quit(0)
-  if cfg.modelName.len == 0:
-    echo "nimagent: no model given (use --model or NIMAGENT_MODEL)"
-    echo usageText
-    quit(1)
   if task.len == 0:
     echo "nimagent: no task given (use --task or a positional argument)"
     echo usageText
     quit(1)
+  if cfg.modelName.len == 0:
+    cfg.modelName = chooseModel(cfg)
+    if cfg.modelName.len == 0:
+      stderr.writeLine("nimagent: no model selected")
+      quit(1)
   let interactive = rawStdin()
   if interactive:
-    echo "[nimagent] live tty; press t to take over, Ctrl-C interrupts shell job"
+    echo "[nimagent] press t to take over between steps (Ctrl-] to return)"
   let (status, submission) = runAgent(cfg, env, task, interactive)
   restoreStdin()
   if env.masterFd >= 0:
